@@ -9,7 +9,11 @@ export function useFFmpeg() {
 	const [error, setError] = useState<string | null>(null);
 
 	useEffect(() => {
-		const ffmpeg = createFFmpeg({ log: true });
+		const corePath = new URL(
+			`${import.meta.env.BASE_URL}ffmpeg/ffmpeg-core.js`,
+			window.location.href,
+		).href;
+		const ffmpeg = createFFmpeg({ log: true, corePath });
 		ffmpegRef.current = ffmpeg;
 
 		ffmpeg.setProgress(({ ratio }) => {

@@ -3,6 +3,11 @@ import tailwindcss from "@tailwindcss/vite";
 import react from "@vitejs/plugin-react";
 import { defineConfig } from "vite";
 
+const crossOriginHeaders = {
+	"Cross-Origin-Opener-Policy": "same-origin",
+	"Cross-Origin-Embedder-Policy": "require-corp",
+};
+
 export default defineConfig({
 	plugins: [tailwindcss(), react()],
 	resolve: {
@@ -10,10 +15,6 @@ export default defineConfig({
 			"@": path.resolve(__dirname, "./src"),
 		},
 	},
-	server: {
-		headers: {
-			"Cross-Origin-Opener-Policy": "same-origin",
-			"Cross-Origin-Embedder-Policy": "require-corp",
-		},
-	},
+	server: { headers: crossOriginHeaders },
+	preview: { headers: crossOriginHeaders },
 });
