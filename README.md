@@ -5,23 +5,21 @@ Chunk Audio is a web-based application that leverages ffmpeg.wasm to split audio
 
 # Usage
 
-Go [here](https://chunk-audio.netlify.app/) to use the app in your browser.
-
-[Use App](https://chunk-audio.netlify.app/)
+[Use Chunk Audio](https://chunkaudio.briansunter.com/)
 
 Setup
 -----
 
 **Pre-requisites**
 
-Ensure Node.js and npm are installed on your system.
+Install Node.js 22.18 or later and Bun.
 
 **Installation**
 
 1. Clone the repository:
 
     ```
-    git clone https://github.com/briansunter/chunk-audio.git
+    git clone https://github.com/thoughtbubble-apps/chunk-audio.git
     ```
 
 2. Navigate to the project directory:
@@ -33,15 +31,20 @@ Ensure Node.js and npm are installed on your system.
 3. Install the dependencies:
 
     ```
-    npm install
+    bun install --frozen-lockfile
     ```
 
 4. Start the application:
 
     ```
-    npm start
+    bun run dev
     ```
     
+Deployment
+----------
+
+Run `bun run deploy:cloudflare` to build and publish the static site on Cloudflare Workers. The build copies the pinned FFmpeg core into the site, and `public/_headers` supplies the isolation headers used by FFmpeg.
+
 Note
 ----
 

@@ -26,4 +26,5 @@ yarn-error.log*
 # Local Netlify folder
 .netlify
 
+/.cloudflare/
 /public/ffmpeg/
