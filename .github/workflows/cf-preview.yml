@@ -1,0 +1,111 @@
+name: Cloudflare PR environment
+on:
+  workflow_run:
+    workflows: [Cloudflare site CI]
+    types: [completed]
+  pull_request_target:
+    branches: [master]
+    types: [closed]
+permissions:
+  actions: read
+  contents: read
+  pull-requests: read
+jobs:
+  identify:
+    if: >-
+      github.event_name == 'pull_request_target' ||
+      (github.event.workflow_run.event == 'pull_request' &&
+       github.event.workflow_run.conclusion == 'success' &&
+       github.event.workflow_run.repository.full_name == github.repository)
+    runs-on: thoughtbubble-ci-prod
+    outputs:
+      pr: ${{ steps.source.outputs.pr }}
+      sha: ${{ steps.source.outputs.sha }}
+    steps:
+      - id: source
+        env:
+          GH_TOKEN: ${{ github.token }}
+          SHA: ${{ github.event.workflow_run.head_sha }}
+          HEAD_REPO: ${{ github.event.workflow_run.head_repository.full_name }}
+          CLOSED: ${{ github.event.pull_request.number }}
+        run: |
+          if [[ "$CLOSED" =~ ^[1-9][0-9]*$ ]]; then
+            echo "pr=$CLOSED" >> "$GITHUB_OUTPUT"
+            exit 0
+          fi
+          [[ "$SHA" =~ ^[0-9a-f]{40}$ ]]
+          pr=$(gh api "repos/$GITHUB_REPOSITORY/commits/$SHA/pulls" | jq -r --arg sha "$SHA" --arg repo "$HEAD_REPO" --arg base "$GITHUB_REPOSITORY" '[.[] | select(.base.repo.full_name == $base and .state == "open" and .head.sha == $sha and .head.repo.full_name == $repo and .base.ref == "master")] | if length == 1 then .[0].number else empty end')
+          if [[ -z "$pr" ]]; then exit 0; fi
+          echo "pr=$pr" >> "$GITHUB_OUTPUT"
+          echo "sha=$SHA" >> "$GITHUB_OUTPUT"
+  reconcile:
+    needs: identify
+    if: needs.identify.outputs.pr != ''
+    runs-on: thoughtbubble-ci-prod
+    timeout-minutes: 12
+    environment:
+      name: cf-delivery
+      url: ${{ steps.publish.outputs.url }}
+    concurrency:
+      group: cf-preview-${{ needs.identify.outputs.pr }}
+      cancel-in-progress: false
+    env:
+      PR: ${{ needs.identify.outputs.pr }}
+      SHA: ${{ needs.identify.outputs.sha }}
+      HEAD_REPO: ${{ github.event.workflow_run.head_repository.full_name }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          persist-credentials: false
+      - uses: actions/setup-node@949feb2413d6458794dcd2491c4babbbce0c15c1
+        with:
+          node-version: '24.18.0'
+          package-manager-cache: false
+      - id: state
+        name: Check the PR still matches this run
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          gh api "repos/$GITHUB_REPOSITORY/pulls/$PR" > "$RUNNER_TEMP/pr.json"
+          jq -e --arg repo "$GITHUB_REPOSITORY" '.base.repo.full_name == $repo and .base.ref == "master"' "$RUNNER_TEMP/pr.json" >/dev/null
+          if [[ "$(jq -r .state "$RUNNER_TEMP/pr.json")" = closed ]]; then
+            echo 'action=delete' >> "$GITHUB_OUTPUT"
+          elif jq -e --arg sha "$SHA" --arg repo "$HEAD_REPO" '.head.repo.full_name == $repo and .head.sha == $sha' "$RUNNER_TEMP/pr.json" >/dev/null; then
+            echo 'action=publish' >> "$GITHUB_OUTPUT"
+          fi
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333
+        if: steps.state.outputs.action == 'publish'
+        with:
+          name: site-${{ needs.identify.outputs.sha }}
+          run-id: ${{ github.event.workflow_run.id }}
+          github-token: ${{ github.token }}
+          path: dist
+      - id: publish
+        name: Publish tested static assets behind Cloudflare Access
+        if: steps.state.outputs.action == 'publish'
+        env:
+          CLOUDFLARE_API_TOKEN: ${{ secrets.CF_WORKER_TOKEN }}
+          CLOUDFLARE_ACCOUNT_ID: 39294887f3cbf359bcdce0d9326f9382
+        run: |
+          test -f dist/index.html
+          test -z "$(find dist -type l -print -quit)"
+          jq -e --arg sha "$SHA" '.service == "chunkaudio" and .sourceSha == $sha' dist/build-info.json >/dev/null
+          npx --yes wrangler@4.149.0 preview --config wrangler.ci.jsonc --worker-name chunkaudio --name "pr-$PR" --tag "${SHA:0:12}" --json > "$RUNNER_TEMP/preview.json"
+          url=$(sed -n '/^{$/,$p' "$RUNNER_TEMP/preview.json" | jq -er '.preview.urls[0]')
+          test "${url%/}" = "https://pr-$PR-chunkaudio.bsunter.workers.dev"
+          for attempt in {1..12}; do
+            target=$(curl -sS --max-time 10 -o /dev/null -w '%{redirect_url}' "$url") || true
+            if [[ "$target" == https://briansunter.cloudflareaccess.com/* ]]; then
+              echo "url=$url" >> "$GITHUB_OUTPUT"
+              echo "PR #$PR preview: $url" >> "$GITHUB_STEP_SUMMARY"
+              exit 0
+            fi
+            sleep 5
+          done
+          exit 1
+      - name: Remove the closed PR preview
+        if: steps.state.outputs.action == 'delete'
+        env:
+          CLOUDFLARE_API_TOKEN: ${{ secrets.CF_WORKER_TOKEN }}
+          CLOUDFLARE_ACCOUNT_ID: 39294887f3cbf359bcdce0d9326f9382
+        run: npx --yes wrangler@4.149.0 preview delete --worker-name chunkaudio --name "pr-$PR" --skip-confirmation

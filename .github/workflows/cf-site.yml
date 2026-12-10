@@ -1,0 +1,87 @@
+name: Cloudflare site CI
+on:
+  pull_request:
+    branches: [master]
+    types: [opened, synchronize, reopened]
+  push:
+    branches: [master]
+permissions:
+  contents: read
+jobs:
+  build:
+    runs-on: ${{ github.event_name == 'pull_request' && 'ubuntu-latest' || 'thoughtbubble-ci-prod' }}
+    timeout-minutes: 20
+    env:
+      SOURCE_SHA: ${{ github.event.pull_request.head.sha || github.sha }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          ref: ${{ env.SOURCE_SHA }}
+          persist-credentials: false
+      - uses: actions/setup-node@949feb2413d6458794dcd2491c4babbbce0c15c1
+        with:
+          node-version: '24.18.0'
+          package-manager-cache: false
+      - uses: oven-sh/setup-bun@0c5077e51419868618aeaa5fe8019c62421857d6
+        with:
+          bun-version: '1.4.2'
+          no-cache: true
+      - name: Install and build the exact revision
+        run: |
+          test "$(git rev-parse HEAD)" = "$SOURCE_SHA"
+          bun install --frozen-lockfile
+          bun run build
+          test -s dist/index.html
+          test -s dist/_headers
+          grep -Fq 'Cross-Origin-Embedder-Policy: require-corp' dist/_headers
+          test -n "$(find dist -type f -name '*.wasm' -size +0c -print -quit)"
+          jq -n --arg sha "$SOURCE_SHA" '{service:"chunkaudio",sourceSha:$sha}' > dist/build-info.json
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9
+        with:
+          name: site-${{ env.SOURCE_SHA }}
+          path: dist/
+          retention-days: 1
+          if-no-files-found: error
+
+  deploy:
+    needs: build
+    if: github.event_name == 'push' && github.ref == 'refs/heads/master'
+    runs-on: thoughtbubble-ci-prod
+    timeout-minutes: 12
+    environment:
+      name: cf-delivery
+      url: https://chunkaudio.briansunter.com
+    concurrency:
+      group: chunkaudio-delivery
+      cancel-in-progress: false
+    permissions:
+      contents: read
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          persist-credentials: false
+      - uses: actions/setup-node@949feb2413d6458794dcd2491c4babbbce0c15c1
+        with:
+          node-version: '24.18.0'
+          package-manager-cache: false
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333
+        with:
+          name: site-${{ github.sha }}
+          path: dist
+      - name: Deploy the tested site and verify its public revision
+        env:
+          GH_TOKEN: ${{ github.token }}
+          CLOUDFLARE_API_TOKEN: ${{ secrets.CF_WORKER_TOKEN }}
+          CLOUDFLARE_ACCOUNT_ID: 39294887f3cbf359bcdce0d9326f9382
+          WRANGLER_OUTPUT_FILE_PATH: ${{ runner.temp }}/versions.ndjson
+        run: |
+          jq -e --arg sha "$GITHUB_SHA" '.service == "chunkaudio" and .sourceSha == $sha' dist/build-info.json >/dev/null
+          npx --yes wrangler@4.149.0 versions upload --config wrangler.ci.jsonc --tag "${GITHUB_SHA:0:12}"
+          version=$(jq -ser '[.[] | select(.type == "version-upload" and .worker_name == "chunkaudio")] | last.version_id' "$WRANGLER_OUTPUT_FILE_PATH")
+          test "$(gh api "repos/$GITHUB_REPOSITORY/git/ref/heads/master" --jq .object.sha)" = "$GITHUB_SHA"
+          npx --yes wrangler@4.149.0 versions deploy "$version@100%" --config wrangler.ci.jsonc --yes
+          for attempt in {1..12}; do
+            if curl -fsS --max-time 10 "https://chunkaudio.briansunter.com/build-info.json?sha=$GITHUB_SHA" | jq -e --arg sha "$GITHUB_SHA" '.sourceSha == $sha' >/dev/null; then exit 0; fi
+            sleep 5
+          done
+          exit 1
