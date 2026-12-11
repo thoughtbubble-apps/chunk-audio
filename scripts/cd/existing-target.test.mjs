@@ -1,8 +1,33 @@
 import {test} from 'node:test';
 import assert from 'node:assert/strict';
 import {target,facts} from './fixtures.mjs';
-import {authorize} from './policy.mjs';
-const policy={...target,sourceTargets:{7:{targetPrNumber:7,workerName:'fixture-pr-7',headRef:'codex/cloudflare-delivery'},8:{targetPrNumber:7,workerName:'fixture-pr-7',headRef:'codex/trusted-worker-delivery-source'}}};delete policy.previewTargets;
-function source(number=8){const f=structuredClone(facts());f.pr.number=number;f.run.pull_requests[0].number=number;for(const head of [f.pr.head,f.run.pull_requests[0].head])head.ref=policy.sourceTargets[number]?.headRef??'wrong';f.run.head_branch=f.pr.head.ref;return f}
-test('actual source PR8 stays distinct from existing target PR7 and aliases are policy-owned',()=>{const f=source(),c=authorize(policy,f);assert.equal(c.prNumber,8);assert.equal(c.sourcePrNumber,8);assert.equal(c.targetPrNumber,7);assert.equal(c.sourceHeadRef,'codex/trusted-worker-delivery-source');assert.equal(c.workerName,'fixture-pr-7');for(const change of [f=>f.pr.number=9,f=>f.pr.head.ref='other',f=>f.run.head_branch='other',f=>f.run.pull_requests[0].head.ref='other',f=>f.pr.base.ref='codex/cloudflare-delivery',f=>f.pr.head.repo.id=9]){const bad=source();change(bad);assert.throws(()=>authorize(policy,bad))}const bad=structuredClone(policy);bad.sourceTargets[8].workerName='fixture-pr-8';assert.throws(()=>authorize(bad,f))});
-test('main push maps exact merged migration PR7 or retargeted source PR8, never a nested merge',()=>{for(const number of [7,8]){const f=source(number);f.run.event='push';f.run.head_sha=f.defaultSha;f.run.head_branch='master';f.event.workflow_run=structuredClone(f.run);f.artifact.name=`worker-${f.defaultSha}-4-1`;f.artifact.workflow_run.head_sha=f.defaultSha;f.mergedPr={number,merged:true,merge_commit_sha:f.defaultSha,head:f.pr.head,base:f.pr.base};const c=authorize(policy,f);assert.equal(c.sourcePrNumber,number);assert.equal(c.targetPrNumber,7);assert.equal(c.prNumber,null);f.mergedPr.base.ref='codex/cloudflare-delivery';assert.throws(()=>authorize(policy,f))}});
+import {authorize,selectTarget} from './policy.mjs';
+
+function source(number,headRef,baseRef){
+  const f=facts();
+  f.pr.number=number;f.pr.head.ref=headRef;f.pr.base.ref=baseRef;
+  f.run.head_branch=headRef;f.run.pull_requests=[structuredClone(f.pr)];
+  f.event.workflow_run=structuredClone(f.run);
+  return f;
+}
+
+test('stacked PR7 and PR8 are admitted to one fixed preview without PR-shaped aliases',()=>{
+  const first=authorize(target,source(7,'codex/cloudflare-delivery','master'));
+  const next=authorize(target,source(8,'codex/trusted-worker-delivery-source','codex/cloudflare-delivery'));
+  assert.equal(first.workerName,'fixture-preview');
+  assert.equal(next.workerName,'fixture-preview');
+  assert.equal(first.previewOrigin,'https://preview.fixture.example');
+  assert.equal(next.previewOrigin,first.previewOrigin);
+  assert.equal(first.sourcePrNumber,7);
+  assert.equal(next.sourcePrNumber,8);
+});
+
+test('unreviewed source/base pairs and obsolete per-PR target substitutions are rejected',()=>{
+  for(const f of [
+    source(7,'codex/cloudflare-delivery','codex/trusted-worker-delivery-source'),
+    source(8,'codex/trusted-worker-delivery-source','master'),
+    source(9,'feature/other','master'),
+  ])assert.throws(()=>authorize(target,f));
+  const context=authorize(target,source(8,'codex/trusted-worker-delivery-source','codex/cloudflare-delivery'));
+  assert.throws(()=>selectTarget(target,{...context,workerName:'fixture-pr-8'}));
+});

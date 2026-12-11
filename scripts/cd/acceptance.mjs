@@ -1,21 +1,87 @@
 import assert from 'node:assert/strict';
-import {readFile,writeFile} from 'node:fs/promises';
+import {appendFile,readFile,writeFile} from 'node:fs/promises';
 import {join,resolve} from 'node:path';
 import {fileURLToPath} from 'node:url';
-import {spawnSync} from 'node:child_process';
+import {chromium} from '@playwright/test';
+import {previewTarget} from './staging.mjs';
 import {selectTarget} from './policy.mjs';
-import {validateDirectory,hash} from '../release/artifact.mjs';
-export function acceptanceOrigin(t,c){selectTarget(t,c);return `https://${c.workerName}.bsunter.workers.dev`}
-export async function boundedBody(response,max){const chunks=[];let size=0;for await(const chunk of response.body){size+=chunk.length;assert(size<=max,'Hosted response bound');chunks.push(chunk)}return Buffer.concat(chunks)}
-export async function waitForVersion(origin,sha,{fetcher=fetch,now=()=>performance.now(),sleep=ms=>new Promise(r=>setTimeout(r,ms)),timeout=60000}={}){
- const deadline=now()+timeout;while(now()<deadline){const r=await fetcher(origin+'/__version',{method:'GET',redirect:'manual',signal:AbortSignal.timeout(Math.max(1,Math.min(5000,Math.ceil(deadline-now()))))});assert([200,404].includes(r.status),'Unexpected readiness response');if(r.status===200){const json=JSON.parse((await boundedBody(r,16384)).toString());if(json.sha===sha)return}await sleep(Math.min(1000,Math.max(0,deadline-now())))}throw Error('Exact source readiness deadline; no upload retry');
+import {validateDirectory} from '../release/artifact.mjs';
+
+export function acceptanceOrigin(t, c) {
+  selectTarget(t, c);
+  return previewTarget(t).origin;
 }
-export async function verifyPublic(t,c,root,fetcher=fetch){const origin=acceptanceOrigin(t,c),m=await validateDirectory(t,root,c);await waitForVersion(origin,c.sourceSha,{fetcher});
- for(const f of m.files.filter(f=>f.path.startsWith('assets/')&&!Object.hasOwn(t.assetMetadata??{},f.path.slice(7)))){const r=await fetcher(origin+(f.path==='assets/index.html'?'/':'/'+f.path.slice(7)),{method:'GET',redirect:'manual',signal:AbortSignal.timeout(30000)});assert.equal(r.status,200);assert.equal(r.headers.get('x-deployed-sha'),c.sourceSha);for(const [key,value]of Object.entries(t.responseHeaders??{}))assert.equal(r.headers.get(key),value);const bytes=await boundedBody(r,f.bytes);assert.equal(bytes.length,f.bytes);assert.equal(hash(bytes),f.sha256);if(f.path.endsWith('.wasm'))assert(r.headers.get('content-type')?.startsWith('application/wasm'))}return {sourcePrNumber:c.sourcePrNumber,targetPrNumber:c.targetPrNumber,sourceHeadRef:c.sourceHeadRef,sourceSha:c.sourceSha,artifactDigest:c.artifactDigest,publicBytesVerified:true,origin};
+
+export function validateAccessChallenge(response, origin) {
+  const expected = new URL(origin);
+  assert.equal(expected.protocol, 'https:');
+  assert([302, 401, 403].includes(response.status), 'Unauthenticated preview request must be stopped by Access');
+  assert.equal(response.headers.get('x-deployed-sha'), null, 'Access challenge must not disclose the deployed application');
+  if (response.status === 302) {
+    const location = response.headers.get('location');
+    assert(location, 'Access redirect location required');
+    const destination = new URL(location, expected);
+    assert(destination.protocol === 'https:');
+    assert(destination.origin === expected.origin && destination.pathname.startsWith('/cdn-cgi/access/login') || destination.hostname.endsWith('.cloudflareaccess.com'), 'Redirect must remain on the host or Cloudflare Access');
+  }
+  return {status: response.status, host: expected.hostname, challenged: true};
 }
-function run(args,env){const result=spawnSync(args[0],args.slice(1),{env,stdio:'inherit',timeout:600000});assert.equal(result.status,0,'Hosted functional acceptance failed')}
-async function main(){const env=process.env;assert(!env.CLOUDFLARE_API_TOKEN&&!env.CLOUDFLARE_WORKER_DELIVERY_TOKEN,'Public acceptance cannot receive provider credential');const t=JSON.parse(await readFile(new URL('./target.json',import.meta.url)));assert(env.RUNNER_TEMP&&/^[0-9]+$/.test(env.GITHUB_RUN_ID));const work=join(env.RUNNER_TEMP,`worker-cd-${env.GITHUB_RUN_ID}`),c=JSON.parse(await readFile(join(work,'context.json'))),root=join(work,'release');const receipt=await verifyPublic(t,c,root);const child={...env,DEPLOY_URL:receipt.origin,CI:'true',WRANGLER_SEND_METRICS:'false'};delete child.GITHUB_TOKEN;
- run(['bun','run','test:browser'],child);
- if(t.lighthouse){const config=JSON.parse(await readFile('lighthouserc.json'));assert.equal(config.ci.assert.preset,'lighthouse:recommended');assert.deepEqual(config.ci.assert.assertions,{canonical:'off'});const chromium=(await import('@playwright/test')).chromium;child.CHROME_PATH=chromium.executablePath();config.ci.collect={url:[receipt.origin],numberOfRuns:3,settings:{chromeFlags:'--no-sandbox --disable-dev-shm-usage'}};const path=join(work,'lighthouse.json');await writeFile(path,JSON.stringify(config));run(['node','node_modules/@lhci/cli/src/cli.js','collect','--config='+path],child);run(['node','node_modules/@lhci/cli/src/cli.js','assert','--config='+path],child)}
- await verifyPublic(t,c,root);await writeFile(join(work,'hosted.json'),JSON.stringify({...receipt,hostedCoreFlow:true,lighthouse:t.lighthouse?'unchanged three-run assertions passed':'not applicable'},null,2)+'\n');if(env.GITHUB_STEP_SUMMARY){const {appendFile}=await import('node:fs/promises');await appendFile(env.GITHUB_STEP_SUMMARY,`Hosted fixture core flow passed at [existing preview](${receipt.origin}); source \`${c.sourceSha}\`; archive \`${c.artifactDigest}\`. Public byte/header verification is separate from the synthetic functional flow.\n`)}}
-if(process.argv[1]&&resolve(process.argv[1])===fileURLToPath(import.meta.url))main().catch(()=>{console.error('Hosted Worker acceptance incomplete; no provider mutation or automatic retry performed.');process.exitCode=1});
+
+export async function verifyProtectedBoundary(t, c, fetcher = fetch) {
+  const origin = acceptanceOrigin(t, c);
+  for (const path of ['/', '/__version']) {
+    const response = await fetcher(new URL(path, origin), {method: 'GET', redirect: 'manual', signal: AbortSignal.timeout(30000)});
+    validateAccessChallenge(response, origin);
+  }
+  return {origin, sourceSha: c.sourceSha, artifactDigest: c.artifactDigest, accessChallengePassed: true, applicationContentExecuted: false};
+}
+
+export async function verifyBrowserBoundary(origin, {browserType = chromium} = {}) {
+  const expected = new URL(origin);
+  assert.equal(expected.protocol, 'https:');
+  const browser = await browserType.launch({headless: true});
+  try {
+    const context = await browser.newContext();
+    const page = await context.newPage();
+    const firstPartyResponses = [];
+    page.on('response', response => {
+      try {
+        const url = new URL(response.url());
+        if (url.origin === expected.origin) firstPartyResponses.push({url, status: response.status()});
+      } catch {}
+    });
+    await context.route('**/*', route => {
+      const url = new URL(route.request().url());
+      if (url.origin === expected.origin || url.hostname.endsWith('.cloudflareaccess.com')) return route.continue();
+      return route.abort();
+    });
+    try { await page.goto(origin, {waitUntil: 'domcontentloaded', timeout: 30000}); } catch {}
+    const root = firstPartyResponses.find(item => item.url.pathname === '/');
+    assert(root && [302, 401, 403].includes(root.status), 'Browser reached the app instead of an Access challenge');
+    assert(!await page.locator('[data-testid="home"]').count(), 'Protected app UI must not load without authentication');
+    await context.close();
+    return {browserAccessChallengePassed: true, applicationContentExecuted: false};
+  } finally {
+    await browser.close();
+  }
+}
+
+async function main() {
+  const env = process.env;
+  assert(!env.CLOUDFLARE_API_TOKEN && !env.CLOUDFLARE_WORKER_DELIVERY_TOKEN, 'Unauthenticated browser boundary check cannot receive provider credentials');
+  const t = JSON.parse(await readFile(new URL('./target.json', import.meta.url)));
+  assert(env.RUNNER_TEMP && /^[0-9]+$/.test(env.GITHUB_RUN_ID));
+  const work = join(env.RUNNER_TEMP, `worker-cd-${env.GITHUB_RUN_ID}`);
+  const c = JSON.parse(await readFile(join(work, 'context.json')));
+  await validateDirectory(t, join(work, 'release'), c);
+  const boundary = await verifyProtectedBoundary(t, c);
+  const browser = await verifyBrowserBoundary(boundary.origin);
+  const receipt = {...boundary, ...browser};
+  await writeFile(join(work, 'hosted.json'), JSON.stringify(receipt, null, 2) + '\n');
+  if (env.GITHUB_STEP_SUMMARY) await appendFile(env.GITHUB_STEP_SUMMARY, `Unauthenticated HTTP and browser checks were stopped by Cloudflare Access at [${boundary.origin}](${boundary.origin}); source \`${c.sourceSha}\`, artifact SHA256 \`${c.artifactDigest}\`. No application code was executed and no Access credential was exposed to the preview. Authenticated application health remains a separate manual validation.\n`);
+}
+
+if (process.argv[1] && resolve(process.argv[1]) === fileURLToPath(import.meta.url)) main().catch(() => {
+  console.error('Protected preview boundary acceptance incomplete; no credential was sent and no application code was intentionally executed.');
+  process.exitCode = 1;
+});
